@@ -48,8 +48,11 @@
 - Git и GitHub.
 - Docker.
 - Docker Compose.
+- FastAPI.
+- Uvicorn.
+- Pydantic.
 
-На следующих этапах будут добавлены FastAPI, MLflow, pytest, GitHub Actions и Streamlit.
+На следующих этапах будут добавлены MLflow, pytest, GitHub Actions и Streamlit.
 
 ## 4. Структура проекта
 
@@ -61,7 +64,8 @@ hse-ml-dl-ops/
 ├── src/
 │   ├── __init__.py
 │   ├── read_data.py
-│   └── train.py
+│   ├── train.py
+│   └── api.py
 ├── artifacts/
 │   └── model.pkl
 ├── .env
@@ -69,6 +73,7 @@ hse-ml-dl-ops/
 ├── .gitignore
 ├── .dockerignore
 ├── Dockerfile.train
+├── Dockerfile.api
 ├── compose.yaml
 ├── requirements.txt
 └── README.md
@@ -86,8 +91,10 @@ hse-ml-dl-ops/
 - `src/read_data.py` - загрузка данных из S3.
 - `src/train.py` - обучение, оценка и сохранение Pipeline.
 - `Dockerfile.train` - конфигурация Docker-образа обучения.
-- `compose.yaml` - конфигурация сервисов и Docker Volume.
+- `compose.yaml` - конфигурация сервисов обучения и inference, порядка их запуска и общего Docker Volume.
 - `.dockerignore` - исключения из контекста сборки Docker.
+- `src/api.py` - REST API для получения предсказаний обученной модели.
+- `Dockerfile.api` - конфигурация Docker-образа сервиса FastAPI.
 
 Файлы `.env`, `artifacts/model.pkl`, виртуальное окружение и локальные данные не включаются в Git.
 
@@ -309,7 +316,7 @@ artifacts/model.pkl
 
 Файл `model.pkl` не включается в Git и воспроизводится при запуске обучения.
 
-На следующих этапах сохранённый Pipeline будет использоваться для предоставления предсказаний через FastAPI.
+Сохраненный Pipeline используется сервисом FastAPI для получения предсказаний без повторного обучения модели.
 
 
 ## 10. Docker Batch: автоматизированное обучение
@@ -321,7 +328,7 @@ artifacts/model.pkl
 - `src/read_data.py` — загрузка данных непосредственно из S3.
 - `src/train.py` — подготовка данных, создание Pipeline, обучение, оценка качества и сериализация модели.
 - `Dockerfile.train` — конфигурация Docker-образа обучения на основе Python 3.11.
-- `compose.yaml` — конфигурация сервиса train и именованного Docker Volume.
+- `compose.yaml` — конфигурация сервисов train и api, порядка их запуска и общего Docker Volume.
 - `.dockerignore` — исключение секретов, локальных данных и артефактов из контекста сборки.
 
 ### Локальный запуск обучения
@@ -341,7 +348,7 @@ python -m src.train
 Сборка образа и запуск контейнера:
 
 ```powershell
-docker compose up --build
+docker compose up --build train
 ```
 
 Контейнер автоматически выполняет следующие операции:
@@ -381,7 +388,7 @@ docker compose run --rm --no-deps train ls -lh /models
 
 Для хранения обученного Pipeline используется именованный Docker Volume `models`, подключённый к директории `/models` внутри контейнера.
 
-Модель сохраняется независимо от жизненного цикла контейнера и в дальнейшем будет доступна сервису FastAPI без повторного обучения.
+Модель сохраняется независимо от жизненного цикла контейнера и используется сервисом FastAPI для получения предсказаний без повторного обучения.
 
 Локальный артефакт `artifacts/model.pkl` и артефакт внутри Docker Volume хранятся отдельно.
 
@@ -401,8 +408,270 @@ docker compose down
 
 При выполнении данной команды Docker Volume с обученной моделью сохраняется.
 
+## 11. FastAPI и Docker Compose
 
-## 11. Этапы реализации
+Для предоставления предсказаний обученной модели реализован REST API на основе FastAPI.
+
+Сервис принимает характеристики жилья в формате JSON, выполняет предобработку с помощью сохранённого sklearn Pipeline и возвращает прогноз стоимости аренды.
+
+### Архитектура приложения
+
+```text
+S3 Object Storage
+        │
+        ▼
+Docker: train
+        │
+        ▼
+Обучение sklearn Pipeline
+        │
+        ▼
+Docker Volume: models
+    /models/model.pkl
+        │
+        ▼
+Docker: api (FastAPI)
+        │
+        ▼
+POST /predict
+        │
+        ▼
+JSON с предсказанием
+```
+
+Приложение состоит из двух сервисов Docker Compose:
+
+| Сервис | Назначение | Режим работы |
+|---|---|---|
+| train | Загрузка данных, обучение, оценка и сохранение Pipeline | Однократное выполнение |
+| api | Загрузка готового Pipeline и получение предсказаний | Постоянная работа |
+
+Сервис `train` сохраняет обученный Pipeline в общий Docker Volume `models`.
+
+Сервис `api` запускается после успешного завершения обучения благодаря настройке `depends_on` с условием `service_completed_successfully`.
+
+Модель загружается один раз при старте FastAPI с использованием механизма lifespan. Повторное обучение при запуске API или обработке запросов не выполняется.
+
+Docker Volume подключается к API в режиме read-only.
+
+### Эндпоинты API
+
+| Метод | Эндпоинт | Назначение |
+|---|---|---|
+| GET | `/` | Информация о сервисе |
+| GET | `/health` | Проверка доступности модели |
+| POST | `/predict` | Получение предсказания стоимости аренды |
+| GET | `/docs` | Интерактивная документация Swagger UI |
+| GET | `/redoc` | Документация ReDoc |
+
+### Входные данные
+
+Для получения предсказания используются девять признаков:
+
+| Признак | Тип | Описание |
+|---|---|---|
+| accommodates | float | Количество гостей |
+| bedrooms | float / null | Количество спален |
+| beds | float / null | Количество кроватей |
+| minimum_nights | float | Минимальное количество ночей |
+| latitude | float | Географическая широта |
+| longitude | float | Географическая долгота |
+| room_type | string / null | Тип размещения |
+| property_type | string / null | Тип недвижимости |
+| neighbourhood_cleansed | string / null | Район расположения жилья |
+
+Валидация входных данных выполняется с помощью Pydantic.
+
+Все девять полей должны присутствовать в запросе. Для признаков, допускающих пропущенные значения, можно передать `null`.
+
+Предобработка признаков выполняется внутри обученного sklearn Pipeline.
+
+### Локальный запуск API
+
+Установите зависимости проекта:
+
+```powershell
+python -m pip install -r requirements.txt
+```
+
+При отсутствии локального файла `artifacts/model.pkl` выполните обучение:
+
+```powershell
+python -m src.train
+```
+
+Запустите API из корневой директории проекта:
+
+```powershell
+python -m uvicorn src.api:app --host 127.0.0.1 --port 8000
+```
+
+После запуска приложение доступно по адресу:
+
+http://localhost:8000
+
+Интерактивная документация:
+
+http://localhost:8000/docs
+
+### Запуск проекта через Docker Compose
+
+Для запуска необходимо:
+
+1. Установить и запустить Docker Desktop.
+2. Клонировать репозиторий.
+3. Создать файл `.env` на основе `.env.example`.
+4. Указать параметры доступа к S3 согласно разделу 6.
+
+Перед запуском приложения через Docker Compose необходимо остановить локальный сервер Uvicorn, если он запущен, чтобы избежать конфликта порта 8000.
+
+Выполните из корневой директории проекта:
+
+```powershell
+docker compose up --build
+```
+
+Docker Compose автоматически:
+
+1. Собирает образы обучения и API.
+2. Запускает сервис `train`.
+3. Загружает данные из S3.
+4. Обучает sklearn Pipeline и рассчитывает метрики.
+5. Сохраняет модель в общий Docker Volume.
+6. Дожидается успешного завершения обучения.
+7. Запускает сервис `api`.
+8. Загружает готовую модель и предоставляет HTTP API на порту 8000.
+
+Предварительное ручное скачивание данных или создание файла `model.pkl` не требуется.
+
+### Проверка состояния контейнеров
+
+В отдельном терминале выполните:
+
+```powershell
+docker compose ps -a
+```
+
+Ожидаемые статусы:
+
+| Сервис | Статус |
+|---|---|
+| train | Exited (0) |
+| api | Up |
+
+Просмотр логов:
+
+```powershell
+docker compose logs train
+docker compose logs api
+```
+
+Проверка доступности API:
+
+```powershell
+Invoke-RestMethod -Uri "http://localhost:8000/health"
+```
+
+Ожидаемый ответ:
+
+```json
+{
+  "status": "ok",
+  "model_loaded": true
+}
+```
+
+### Пример запроса на предсказание
+
+Метод: `POST`
+
+Адрес: `http://localhost:8000/predict`
+
+Формат данных: `application/json`
+
+Пример тела запроса:
+
+```json
+{
+  "accommodates": 2,
+  "bedrooms": 1,
+  "beds": 1,
+  "minimum_nights": 2,
+  "latitude": 51.5074,
+  "longitude": -0.1278,
+  "room_type": "Entire home/apt",
+  "property_type": "Entire rental unit",
+  "neighbourhood_cleansed": "Westminster"
+}
+```
+
+Пример запроса через Windows PowerShell:
+
+```powershell
+$body = @{
+    accommodates = 2
+    bedrooms = 1
+    beds = 1
+    minimum_nights = 2
+    latitude = 51.5074
+    longitude = -0.1278
+    room_type = "Entire home/apt"
+    property_type = "Entire rental unit"
+    neighbourhood_cleansed = "Westminster"
+} | ConvertTo-Json
+
+Invoke-RestMethod `
+    -Uri "http://localhost:8000/predict" `
+    -Method Post `
+    -ContentType "application/json" `
+    -Body $body
+```
+
+Пример формата ответа:
+
+```json
+{
+  "prediction": 145.73
+}
+```
+
+Приведённое значение является иллюстративным. Фактическое предсказание зависит от обученной модели и переданных характеристик жилья.
+
+При успешном запросе API возвращает HTTP-код 200.
+
+При отсутствии обязательных полей или некорректных типах данных API возвращает HTTP-код 422.
+
+### Получение предсказания через Swagger UI
+
+1. Откройте http://localhost:8000/docs.
+2. Выберите эндпоинт `POST /predict`.
+3. Нажмите Try it out.
+4. Вставьте JSON с характеристиками жилья.
+5. Нажмите Execute.
+6. Проверьте код ответа и полученное предсказание.
+
+### Безопасность и хранение модели
+
+- Секретные ключи S3 передаются только сервису обучения через переменные окружения.
+- Сервис API не требует доступа к S3.
+- Обученный Pipeline хранится в общем Docker Volume `models`.
+- API подключается к Docker Volume в режиме read-only.
+- Секреты и сериализованные модели не включаются в Git-репозиторий и Docker-образы.
+- Для обучения и inference используются одинаковые версии основных ML-библиотек.
+
+### Остановка приложения
+
+Для остановки и удаления контейнеров выполните:
+
+```powershell
+docker compose down
+```
+
+Именованный Docker Volume с обученной моделью при этом сохраняется.
+
+Команда `docker compose down -v` дополнительно удаляет Docker Volume и сохранённую в нём модель.
+
+## 12. Этапы реализации
 
 ### ДЗ1. ML-пайплайн и Docker
 
@@ -410,7 +679,7 @@ docker compose down
 - [x] Загрузка данных из S3 и обучение модели.
 - [x] Создание воспроизводимого sklearn Pipeline.
 - [x] Контейнеризация обучения модели.
-- [ ] Разработка FastAPI и Docker Compose.
+- [x] Разработка FastAPI и Docker Compose.
 
 ### ДЗ2. MLflow, тесты, CI и Streamlit
 
@@ -419,7 +688,7 @@ docker compose down
 - [ ] Настройка GitHub Actions.
 - [ ] Создание Streamlit-приложения.
 
-## 12. Организация разработки
+## 13. Организация разработки
 
 Каждая часть домашнего задания выполняется в отдельной ветке Git от актуального состояния `main`.
 
