@@ -55,7 +55,7 @@ airbnb-mlops/
 Клонирование репозитория:
 
 ```powershell
-git clone https://github.com/USERNAME/airbnb-mlops.git
+git clone https://github.com/kivirciks/hse-ml-dl-ops.git
 cd airbnb-mlops
 ```
 
@@ -117,7 +117,7 @@ python -m jupyterlab
 ### ДЗ1. ML-пайплайн и Docker
 
 - [x] Создание репозитория и начальной структуры проекта.
-- [ ] Загрузка данных из S3 и обучение модели.
+- [x] Загрузка данных из S3 и обучение модели.
 - [ ] Создание воспроизводимого sklearn Pipeline.
 - [ ] Контейнеризация обучения модели.
 - [ ] Разработка FastAPI и Docker Compose.
