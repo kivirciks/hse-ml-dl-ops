@@ -1,0 +1,19 @@
+services:
+  train:
+    build:
+      context: .
+      dockerfile: Dockerfile.train
+
+    env_file:
+      - .env
+
+    environment:
+      MODEL_PATH: /models/model.pkl
+
+    volumes:
+      - models:/models
+
+    restart: "no"
+
+volumes:
+  models:
