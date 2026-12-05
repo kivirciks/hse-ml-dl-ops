@@ -1,8 +1,8 @@
-numpy
-pandas
-scikit-learn
-boto3
-python-dotenv
-matplotlib
+numpy==1.26.4
+pandas==2.2.3
+scikit-learn==1.6.1
+boto3==1.37.38
+python-dotenv==1.1.0
+matplotlib==3.10.1
 jupyterlab
 ipykernel
